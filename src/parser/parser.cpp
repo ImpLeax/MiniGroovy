@@ -7,8 +7,7 @@ namespace minigroovy {
 
 namespace {
 
-// Виняток, яким fail() перериває рекурсивний спуск (аналог SystemExit у прикладі
-// з методичних матеріалів). Діагностику на цей момент уже записано в error_.
+// Виняток, яким fail() перериває рекурсивний спуск. Діагностику на цей момент уже записано в error_.
 struct SyntaxFailure {};
 
 constexpr int kTraceIndent = 2;  // крок відступу журналу розбору
@@ -138,7 +137,9 @@ void Parser::traceLine(std::string_view text) {
 // Program = { GlobalItem } .
 void Parser::parseProgram() {
     TraceScope scope(*this, "parseProgram");
-    while (!atEnd()) parseGlobalItem();
+    while (!atEnd()){
+        parseGlobalItem();
+    } 
 }
 
 // GlobalItem = Declaration | FunctionDecl | Statement .

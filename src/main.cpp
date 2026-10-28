@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
     }
     std::cout << '\n';
     minigroovy::printSummary(std::cout, result);
-    // Синтаксичний аналіз запускається лише після успішного лексичного.
+
     if (!result.ok()) return 1;
 
     std::cout << '\n';
