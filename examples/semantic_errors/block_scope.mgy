@@ -1,0 +1,6 @@
+// Expected: line 6
+if (true) {
+    int inner = 1;
+    print(inner);
+}
+print(inner);

@@ -1,0 +1,6 @@
+// Expected: line 5
+int count = 1;
+{
+    int count = 2;
+    int count = 3;
+}

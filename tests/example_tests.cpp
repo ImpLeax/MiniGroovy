@@ -64,6 +64,27 @@ void checkParse(TestRunner& t, const std::filesystem::path& path, int expectedLi
                                   detail));
 }
 
+// Синтаксично коректна програма; семантичний аналіз має завершитися
+// аварійно саме в рядку expectedLine (-1 — успішно).
+void checkSemantics(TestRunner& t, const std::filesystem::path& path, int expectedLine) {
+    const LexResult lexed = Lexer(readFile(path)).run();
+    const ParseResult parsed = lexed.ok() ? Parser(lexed.tokens).run() : ParseResult{};
+    std::string detail = "analyzed successfully";
+    if (!lexed.ok()) detail = "lexical error: " + lexed.error->message;
+    if (parsed.error) detail = std::format("syntax error at line {}: {}", parsed.error->line, parsed.error->message);
+    if (parsed.semanticError) {
+        detail = std::format("error at line {}: {}", parsed.semanticError->line, parsed.semanticError->message);
+    }
+
+    const int actualLine = parsed.semanticError ? parsed.semanticError->line : -1;
+    const bool ok = lexed.ok() && !parsed.error && actualLine == expectedLine;
+    const std::string name = expectedLine < 0 ? "example " + path.filename().string() + " is semantically valid"
+                                              : "semantic error example " + path.filename().string();
+    t.check(ok, name, std::format("expected {}, got {}",
+                                  expectedLine < 0 ? "success" : std::format("error at line {}", expectedLine),
+                                  detail));
+}
+
 }  // namespace
 
 void runExampleTests(TestRunner& t, const std::filesystem::path& examplesDir) {
@@ -94,6 +115,16 @@ void runExampleTests(TestRunner& t, const std::filesystem::path& examplesDir) {
         const std::string name = entry.path().filename().string();
         if (entry.path().extension() != ".mgy" || name == "tmp.mgy") continue;
         checkParse(t, entry.path(), name == "lexically_valid.mgy" ? 3 : -1);
+        if (name != "lexically_valid.mgy") checkSemantics(t, entry.path(), -1);
+    }
+
+    // Кожен файл у examples/semantic_errors/ має зупинити семантичний аналіз у рядку з коментаря.
+    const std::filesystem::path semanticErrorsDir = examplesDir / "semantic_errors";
+    if (std::filesystem::exists(semanticErrorsDir)) {
+        for (const auto& entry : std::filesystem::directory_iterator(semanticErrorsDir)) {
+            if (entry.path().extension() != ".mgy") continue;
+            checkSemantics(t, entry.path(), expectedLineOf(readFile(entry.path())));
+        }
     }
 
     // Кожен файл у examples/syntax_errors/ має зупинити розбір у рядку з коментаря «// Expected: line N».

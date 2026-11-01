@@ -1,0 +1,4 @@
+// Expected: line 4
+float price = 12.5;
+int whole = int(price);
+int rounded = price;

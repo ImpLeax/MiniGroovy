@@ -1,0 +1,46 @@
+// Scopes, calls before declaration and mutual recursion
+final int LIMIT = 3;
+int counter = 0;
+
+// twice is declared below, its signature is taken from the header
+print(twice(LIMIT));
+print("\n");
+
+int twice(int x) {
+    return x * 2;
+}
+
+boolean isEven(int n) {
+    if (n == 0) {
+        return true;
+    }
+    return isOdd(n - 1);
+}
+
+boolean isOdd(int n) {
+    if (n == 0) {
+        return false;
+    }
+    return isEven(n - 1);
+}
+
+// The loop variable and the inner counter exist only inside the loop
+for (int i = 0; i < LIMIT; i = i + 1) {
+    int counter = i * 2;
+    print(counter);
+    print("\n");
+}
+print(counter);
+print("\n");
+
+// Every switch section is a separate scope
+switch (counter) {
+    case 0:
+        String text = "zero\n";
+        print(text);
+        break;
+    default:
+        String text = "other\n";
+        print(text);
+}
+print(isEven(4));

@@ -1,11 +1,11 @@
-// Транслятор MiniGroovy: лексичний (КП1) і синтаксичний (КП2) аналізатори.
+// Транслятор MiniGroovy: лексичний (КП1), синтаксичний (КП2) і семантичний (КП3) аналізатори.
 //
 // Використання:  minigroovy.exe [--trace] [--parse-trace] <file.mgy>
 //                --trace       — покроково показати роботу діаграми станів
 //                --parse-trace — показати журнал рекурсивного спуску
 // Коди виходу:   0 — аналіз успішний, 1 — лексична помилка,
 //                2 — неправильні аргументи або файл не прочитано,
-//                3 — синтаксична помилка.
+//                3 — синтаксична помилка, 4 — семантична помилка.
 
 #include <filesystem>
 #include <fstream>
@@ -33,10 +33,11 @@ namespace {
 constexpr std::string_view kSourceExtension = ".mgy";
 
 void printUsage(std::ostream& out) {
-    out << "MiniGroovy lexical and syntax analyzer\n"
+    out << "MiniGroovy lexical, syntax and semantic analyzer\n"
         << "Usage: minigroovy [--trace] [--parse-trace] <file" << kSourceExtension << ">\n"
         << "Prints the symbol table, the identifier table and the constant table,\n"
-        << "then checks the syntax of the program by recursive descent.\n"
+        << "checks the syntax of the program by recursive descent, then checks\n"
+        << "declarations, scopes and types and prints the name table.\n"
         << "  --trace         show every step of the state diagram before the tables\n"
         << "  --parse-trace   show every call of the recursive descent parser\n";
 }
@@ -110,5 +111,14 @@ int main(int argc, char** argv) {
     minigroovy::Parser parser(result.tokens, parseTrace ? &std::cout : nullptr);
     const minigroovy::ParseResult parsed = parser.run();
     minigroovy::printParseSummary(std::cout, parsed);
-    return parsed.ok() ? 0 : 3;
+    if (parsed.error) return 3;
+
+    // Семантичний аналіз виконано другим проходом парсера.
+    std::cout << '\n';
+    if (!parsed.semanticError) {
+        minigroovy::printNameTable(std::cout, parser.symbols());
+        std::cout << '\n';
+    }
+    minigroovy::printSemanticSummary(std::cout, parsed);
+    return parsed.semanticError ? 4 : 0;
 }

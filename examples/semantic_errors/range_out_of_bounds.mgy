@@ -1,0 +1,5 @@
+// Expected: line 5
+type Percent = 0..100;
+Percent low = 0;
+Percent high = 100;
+Percent wrong = 150;

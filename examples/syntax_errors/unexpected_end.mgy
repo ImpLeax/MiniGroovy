@@ -4,3 +4,4 @@ int square(int n) {
         n = -n;
     }
     return n * n;
+}

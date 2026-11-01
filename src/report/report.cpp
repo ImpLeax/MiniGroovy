@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "lexer/token.hpp"
+#include "semantic/types.hpp"
 
 namespace minigroovy {
 
@@ -37,6 +38,31 @@ std::size_t columnWidth(const Range& rows, Projection lexemeOf) {
 }
 
 void printRule(std::ostream& out, std::size_t width) { out << std::string(width, '-') << '\n'; }
+
+// Стовпець «Type» таблиці імен: для функції — сигнатура, для користувацьких типів — прочерк.
+std::string symbolType(const Symbol& s) {
+    if (s.kind == SymbolKind::Enum || s.kind == SymbolKind::Range) return "-";
+    if (s.kind != SymbolKind::Function || s.function == nullptr) return typeName(s.type);
+    std::string text = typeName(s.function->returnType) + "(";
+    for (std::size_t i = 0; i < s.function->params.size(); ++i) {
+        if (i > 0) text += ", ";
+        text += typeName(s.function->params[i].type);
+    }
+    return text + ")";
+}
+
+// Стовпець «Value»: значення константи, елементи перелічення або межі діапазону.
+std::string symbolValue(const Symbol& s) {
+    if (s.kind == SymbolKind::Enum && s.userType != nullptr) {
+        std::string text;
+        for (const std::string& item : s.userType->items) text += (text.empty() ? "" : ", ") + item;
+        return text;
+    }
+    if (s.kind == SymbolKind::Range && s.userType != nullptr) {
+        return std::format("{}..{}", s.userType->low, s.userType->high);
+    }
+    return s.value ? escapeForDisplay(valueText(*s.value)) : "";
+}
 
 }  // namespace
 
@@ -87,13 +113,43 @@ void printSummary(std::ostream& out, const LexResult& result) {
 }
 
 void printParseSummary(std::ostream& out, const ParseResult& result) {
-    if (result.ok()) {
+    if (!result.error) {
         out << "Parser: syntax analysis completed successfully\n";
         return;
     }
     const SyntaxError& e = *result.error;
     out << std::format("Parser: error at line {}, column {}: {}\n", e.line, e.column, e.message);
     out << "Parser: syntax analysis aborted\n";
+}
+
+void printNameTable(std::ostream& out, const SymbolTable& table) {
+    const auto& symbols = table.symbols();
+    const std::size_t nameWidth = columnWidth(symbols, [](const Symbol& s) -> const std::string& { return s.name; });
+    std::size_t typeWidth = 6;
+    for (const Symbol& s : symbols) typeWidth = std::max(typeWidth, symbolType(s).size());
+    const std::string header = std::format("{:>5}  {:>5}  {:<{}}  {:<9}  {:<{}}  {:>5}  {:<6}  {}", "#", "Line",
+                                           "Name", nameWidth, "Kind", "Type", typeWidth, "Level", "Scope", "Value");
+    out << "Name table (tableOfNames)\n" << header << '\n';
+    printRule(out, header.size());
+
+    int number = 0;
+    for (const Symbol& s : symbols) {
+        const std::string row =
+            std::format("{:>5}  {:>5}  {:<{}}  {:<9}  {:<{}}  {:>5}  {:<6}  {}", ++number, s.line, s.name, nameWidth,
+                        symbolKindName(s.kind), symbolType(s), typeWidth, s.level, s.scope, symbolValue(s));
+        // Без пробілів у кінці рядка, якщо значення немає.
+        out << row.substr(0, row.find_last_not_of(' ') + 1) << '\n';
+    }
+}
+
+void printSemanticSummary(std::ostream& out, const ParseResult& result) {
+    if (!result.semanticError) {
+        out << "Semantic: semantic analysis completed successfully\n";
+        return;
+    }
+    const SemanticError& e = *result.semanticError;
+    out << std::format("Semantic: error at line {}, column {}: {}\n", e.line, e.column, e.message);
+    out << "Semantic: semantic analysis aborted\n";
 }
 
 }  // namespace minigroovy

@@ -1,0 +1,9 @@
+// Expected: line 7
+int n = 2;
+switch (n) {
+    case 1:
+        print("one\n");
+        break;
+    case 1:
+        print("again\n");
+}

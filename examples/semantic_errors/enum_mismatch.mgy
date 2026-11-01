@@ -1,0 +1,5 @@
+// Expected: line 5
+enum Color { RED, GREEN }
+enum Light { RED, GREEN }
+Color c = Color.RED;
+boolean same = c == Light.RED;

@@ -27,15 +27,16 @@ Outcome analyze(const std::string& source) {
 
 std::string describe(const Outcome& outcome) {
     if (!outcome.lexOk) return "lexical error";
-    if (outcome.parse.ok()) return "parsed successfully";
+    if (!outcome.parse.error) return "parsed successfully";
     const SyntaxError& e = *outcome.parse.error;
     return std::format("error at {}:{}: {}", e.line, e.column, e.message);
 }
 
-// Фрагмент має бути синтаксично коректним.
+// Фрагмент має бути синтаксично коректним (семантику тут не перевіряємо:
+// фрагменти використовують неоголошені імена).
 void expectValid(TestRunner& t, const std::string& name, const std::string& source) {
     const Outcome outcome = analyze(source);
-    t.check(outcome.lexOk && outcome.parse.ok(), name, describe(outcome));
+    t.check(outcome.lexOk && !outcome.parse.error, name, describe(outcome));
 }
 
 // Розбір має аварійно завершитися в рядку line з повідомленням, що містить fragment.

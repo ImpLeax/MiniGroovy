@@ -1,0 +1,4 @@
+// Expected: line 4
+String name = "Alex";
+int age = 20;
+print(name + age);
