@@ -64,7 +64,7 @@ ParseResult Parser::run() {
         result.error = error_;
         return result;
     }
-    // Прохід 2: семантичний аналіз. Синтаксис уже перевірено, журнал не потрібен.
+    // Прохід 2: семантичний аналіз і генерування ПОЛІЗ. Синтаксис уже перевірено, журнал не потрібен.
     std::ostream* trace = std::exchange(trace_, nullptr);
     runPass(true);
     trace_ = trace;
@@ -83,6 +83,7 @@ bool Parser::runPass(bool semantic) {
     currentFunction_ = nullptr;
     breakables_.clear();
     negateNext_ = false;
+    resetCodegen();
     try {
         parseProgram();
     } catch (const SyntaxFailure&) {
@@ -237,17 +238,24 @@ void Parser::parseLocalDeclaration() {
 // VarDeclaration = Type Ident [ '=' Expression ] ';' .
 // Ім'я оголошується після ініціалізатора: звертатися до змінної у власному
 // ініціалізаторі не можна.
+// ПОЛІЗ: x ПОЛІЗ(Expression) = (без ініціалізатора — значення за замовчуванням).
 void Parser::parseVarDeclaration() {
     TraceScope scope(*this, "parseVarDeclaration");
     const Type type = parseType();
     const Token& name = parseToken(TokenType::Id);
+    const std::string target = reserveVariable(name.lexeme, type);
+    emit(target, "l-val");
     if (at(TokenType::AssignOp)) {
         parseToken(TokenType::AssignOp, "=");
         const ExprInfo init = parseExpression();
         checkAssignable(type, init, std::format("initialization of '{}'", name.lexeme));
+        emitStore(type, init);
+    } else {
+        emitDefault(type);
     }
+    emit("=", "assign_op");
     parseToken(TokenType::Punct, ";");
-    declare(name, SymbolKind::Variable, type);
+    if (Symbol* symbol = declare(name, SymbolKind::Variable, type)) symbol->target = target;
 }
 
 // ConstDeclaration = 'final' Type Ident '=' Expression ';' .
@@ -257,12 +265,18 @@ void Parser::parseConstDeclaration() {
     parseToken(TokenType::Keyword, "final");
     const Type type = parseType();
     const Token& name = parseToken(TokenType::Id);
+    const std::string target = reserveVariable(name.lexeme, type);
+    emit(target, "l-val");
     parseToken(TokenType::AssignOp, "=");
     const ExprInfo init = parseExpression();
     parseToken(TokenType::Punct, ";");
     checkAssignable(type, init, std::format("initialization of '{}'", name.lexeme));
+    emitStore(type, init);
+    emit("=", "assign_op");
 
-    if (Symbol* symbol = declare(name, SymbolKind::Constant, type); symbol != nullptr && init.literal) {
+    Symbol* symbol = declare(name, SymbolKind::Constant, type);
+    if (symbol != nullptr) symbol->target = target;
+    if (symbol != nullptr && init.literal) {
         symbol->value = init.value;
         // Ціле значення константи типу float зберігаємо як дійсне.
         if (const auto* i = std::get_if<std::int64_t>(&*init.value); i != nullptr && type.base == BaseType::Float) {
@@ -272,17 +286,25 @@ void Parser::parseConstDeclaration() {
 }
 
 // ArrayDeclaration = Type Ident '[' ArraySize ']' [ '=' '{' InitList '}' ] ';' .
+// ПОЛІЗ: a ANEW (новий масив зі значеннями за замовчуванням), далі для кожного
+// ініціалізатора a i ПОЛІЗ(Expression) ASTORE.
 void Parser::parseArrayDeclaration() {
     TraceScope scope(*this, "parseArrayDeclaration");
-    Type type = parseType();
+    const Type type = parseType();
     const Token& name = parseToken(TokenType::Id);
     parseToken(TokenType::Bracket, "[");
     const int length = parseArraySize();
     parseToken(TokenType::Bracket, "]");
+    Type arrayType = type;
+    arrayType.array = true;
+    arrayType.length = length;
+    const std::string target = reserveVariable(name.lexeme, arrayType);
+    emit(target, "l-val");
+    emit("ANEW", "arr_op");
     if (at(TokenType::AssignOp)) {
         parseToken(TokenType::AssignOp, "=");
         parseToken(TokenType::Brace, "{");
-        const std::vector<ExprInfo> values = parseInitList();
+        const std::vector<ExprInfo> values = parseInitList(target, type);
         parseToken(TokenType::Brace, "}");
         if (static_cast<int>(values.size()) != length) {
             failSem(name, std::format("array '{}' has {} elements but {} initializers are given", name.lexeme,
@@ -293,9 +315,7 @@ void Parser::parseArrayDeclaration() {
         }
     }
     parseToken(TokenType::Punct, ";");
-    type.array = true;
-    type.length = length;
-    declare(name, SymbolKind::Array, type);
+    if (Symbol* symbol = declare(name, SymbolKind::Array, arrayType)) symbol->target = target;
 }
 
 // EnumDeclaration = 'enum' Ident '{' EnumItems '}' .
@@ -357,12 +377,22 @@ int Parser::parseArraySize() {
 }
 
 // InitList = Expression { ',' Expression } .
-std::vector<ExprInfo> Parser::parseInitList() {
+// Кожен вираз записується в наступний елемент масиву array.
+std::vector<ExprInfo> Parser::parseInitList(const std::string& array, const Type& element) {
     TraceScope scope(*this, "parseInitList");
-    std::vector<ExprInfo> values{parseExpression()};
+    std::vector<ExprInfo> values;
+    const auto parseElement = [&] {
+        emit(array, "r-val");
+        emit(std::to_string(values.size()), "int");
+        const ExprInfo value = parseExpression();
+        emitStore(element, value);
+        emit("ASTORE", "arr_op");
+        values.push_back(value);
+    };
+    parseElement();
     while (at(TokenType::Punct, ",")) {
         parseToken(TokenType::Punct, ",");
-        values.push_back(parseExpression());
+        parseElement();
     }
     return values;
 }
@@ -423,12 +453,24 @@ void Parser::parseFunctionDecl() {
     const FunctionInfo* function = declareFunction(name, returnType, params);
     symbols_.openScope();
     currentFunction_ = function;
-    for (const ParamDecl& param : params) declare(*param.name, SymbolKind::Parameter, param.type);
+    // Тіло функції — окремий модуль ПОЛІЗ; параметри — перші змінні його секції .vars.
+    if (function != nullptr) beginFunctionModule(*function);
+    for (const ParamDecl& param : params) {
+        const std::string target = reserveVariable(param.name->lexeme, param.type);
+        if (Symbol* symbol = declare(*param.name, SymbolKind::Parameter, param.type)) symbol->target = target;
+    }
 
     const bool returns = parseBlock(false);
     if (returnType.base != BaseType::Void && !returns) {
         failSem(name, std::format("function '{}' does not return a value on every path", name.lexeme));
     }
+    // Функція void може завершитися без return: тоді повернення — в кінці тіла
+    // (якщо тіло вже не закінчується інструкцією RET).
+    if (returnType.base == BaseType::Void && semantic_ &&
+        (gen_->module->code.empty() || gen_->module->code.back().lexeme != "RET")) {
+        emit("RET");
+    }
+    endFunctionModule();
     currentFunction_ = nullptr;
     symbols_.closeScope();
 }
@@ -549,6 +591,7 @@ bool Parser::parseBlock(bool newScope) {
 }
 
 // Assignment = Target '=' Expression ';' .
+// ПОЛІЗ: x ПОЛІЗ(Expression) =   або   a ПОЛІЗ(index) ПОЛІЗ(Expression) ASTORE.
 void Parser::parseAssignment() {
     TraceScope scope(*this, "parseAssignment");
     const TargetInfo target = parseTarget();
@@ -556,6 +599,7 @@ void Parser::parseAssignment() {
     const ExprInfo value = parseExpression();
     parseToken(TokenType::Punct, ";");
     checkAssignable(target.type, value, std::format("assignment to '{}'", target.name->lexeme));
+    emitAssign(target, value);
 }
 
 // Target = Ident [ '[' Expression ']' ] .
@@ -564,10 +608,11 @@ Parser::TargetInfo Parser::parseTarget() {
     TraceScope scope(*this, "parseTarget");
     const Token& name = parseToken(TokenType::Id);
     if (at(TokenType::Bracket, "[")) {
+        emitVariable(symbols_.lookup(name.lexeme), "r-val");  // посилання на масив
         parseToken(TokenType::Bracket, "[");
         const ExprInfo index = parseExpression();
         parseToken(TokenType::Bracket, "]");
-        return {elementValue(name, index).type, &name};
+        return {elementValue(name, index).type, &name, true};
     }
     const Symbol* symbol = findSymbol(name);
     if (symbol == nullptr) return {Type{}, &name};
@@ -578,6 +623,7 @@ Parser::TargetInfo Parser::parseTarget() {
     } else if (symbol->kind != SymbolKind::Variable && symbol->kind != SymbolKind::Parameter) {
         failSem(name, std::format("'{}' is not a variable", name.lexeme));
     }
+    emitVariable(symbol, "l-val");
     return {symbol->type, &name};
 }
 
@@ -592,32 +638,49 @@ void Parser::parseOutput() {
     parseToken(TokenType::Punct, ";");
     const bool printable = !value.type.array && value.type.base != BaseType::Enum && value.type.base != BaseType::Void;
     if (!printable) failSem(*value.token, std::format("print cannot output a value of type {}", typeName(value.type)));
+    emit("WRITE", "out_op");  // вивід без переведення рядка (розширення PSM)
 }
 
 // IfStatement = 'if' '(' Expression ')' Block [ 'else' Block ] .
 // Гарантує повернення лише за наявності else, коли його гарантують обидва блоки.
+// ПОЛІЗ: ПОЛІЗ(Expression) m1 JF ПОЛІЗ(Block1) m2 JMP m1 : ПОЛІЗ(Block2) m2 :
+//        без else: ПОЛІЗ(Expression) m1 JF ПОЛІЗ(Block1) m1 :
 bool Parser::parseIf() {
     TraceScope scope(*this, "parseIf");
     parseToken(TokenType::Keyword, "if");
     parseToken(TokenType::Paren, "(");
     checkCondition(parseExpression(), "if");
     parseToken(TokenType::Paren, ")");
+    const std::string elseLabel = createLabel();
+    emitJumpIfFalse(elseLabel);
     const bool thenReturns = parseBlock();
     if (atKeyword("else")) {
         parseToken(TokenType::Keyword, "else");
+        const std::string endLabel = createLabel();
+        emitJump(endLabel);
+        setLabel(elseLabel);
         const bool elseReturns = parseBlock();
+        setLabel(endLabel);
         return thenReturns && elseReturns;
     }
+    setLabel(elseLabel);
     return false;
 }
 
 // SwitchStatement = 'switch' '(' Expression ')' '{' { SwitchSection } '}' .
 // Гарантує повернення, якщо є default, немає break цього switch, а остання
 // секція гарантує повернення: через провалювання кожен шлях доходить до неї.
+// ПОЛІЗ: селектор зберігається в тимчасовій змінній, секції йдуть підряд (провалювання),
+// а перевірки значень case — після секцій, коли всі значення вже відомі:
+//   s ПОЛІЗ(Expression) =  mT JMP
+//   m1 : ПОЛІЗ(секція 1)  m2 : ПОЛІЗ(секція 2) ...  mE JMP
+//   mT : s v1 != m1 JF  s v2 != m2 JF ...  (mDefault | mE) JMP  mE :
 bool Parser::parseSwitch() {
     TraceScope scope(*this, "parseSwitch");
     parseToken(TokenType::Keyword, "switch");
     parseToken(TokenType::Paren, "(");
+    const std::string temp = reserveTemp("switch");
+    emit(temp, "l-val");
     const ExprInfo selector = parseExpression();
     parseToken(TokenType::Paren, ")");
     const bool allowed = isIntegral(selector.type) ||
@@ -628,9 +691,16 @@ bool Parser::parseSwitch() {
                 std::format("switch selector must be int, String or enum, found {}", typeName(selector.type)));
     }
 
+    setVariableType(temp, selector.type);
+    emit("=", "assign_op");
+    const std::string testLabel = createLabel();
+    const std::string endLabel = createLabel();
+    emitJump(testLabel);
+
     parseToken(TokenType::Brace, "{");
-    SwitchContext context{selector.type, {}};
-    breakables_.push_back({true});
+    SwitchContext context;
+    context.selector = selector.type;
+    breakables_.push_back({true, false, endLabel});
     bool lastReturns = false;
     while (!at(TokenType::Brace, "}")) {
         if (!atKeyword("case") && !atKeyword("default")) failExpected("'case', 'default' or '}'");
@@ -639,6 +709,17 @@ bool Parser::parseSwitch() {
     const bool hasBreak = breakables_.back().hasBreak;
     breakables_.pop_back();
     parseToken(TokenType::Brace, "}");
+
+    emitJump(endLabel);
+    setLabel(testLabel);
+    for (const auto& [value, section] : context.cases) {
+        emit(temp, "r-val");
+        emit(value.lexeme, value.token);
+        emit("!=", "rel_op");
+        emitJumpIfFalse(section);
+    }
+    emitJump(context.defaultLabel.empty() ? endLabel : context.defaultLabel);
+    setLabel(endLabel);
     return context.hasDefault && !hasBreak && lastReturns;
 }
 
@@ -646,6 +727,8 @@ bool Parser::parseSwitch() {
 // Кожна секція — окрема область видимості.
 bool Parser::parseSwitchSection(SwitchContext& context) {
     TraceScope scope(*this, "parseSwitchSection");
+    context.section = createLabel();
+    setLabel(context.section);
     parseSwitchLabel(context);
     while (atKeyword("case") || atKeyword("default")) parseSwitchLabel(context);
     symbols_.openScope();
@@ -661,6 +744,7 @@ void Parser::parseSwitchLabel(SwitchContext& context) {
         const Token& label = parseToken(TokenType::Keyword, "default");
         if (context.hasDefault) failSem(label, "switch has more than one default label");
         context.hasDefault = true;
+        context.defaultLabel = context.section;
     } else {
         parseToken(TokenType::Keyword, "case");
         parseCaseValue(context);
@@ -701,24 +785,37 @@ void Parser::parseCaseValue(SwitchContext& context) {
         failExpected("case value (integer, string or enumeration constant)");
     }
     checkCaseLabel(context, label);
+    if (semantic_ && label.value) context.cases.emplace_back(literalInstruction(*label.value), context.section);
 }
 
 // WhileStatement = 'while' '(' Expression ')' Block .
 // Цикли не гарантують повернення: тіло може не виконатися жодного разу.
+// ПОЛІЗ: m1 : ПОЛІЗ(Expression) m2 JF ПОЛІЗ(Block) m1 JMP m2 :
 bool Parser::parseWhile() {
     TraceScope scope(*this, "parseWhile");
     parseToken(TokenType::Keyword, "while");
+    const std::string startLabel = createLabel();
+    setLabel(startLabel);
     parseToken(TokenType::Paren, "(");
     checkCondition(parseExpression(), "while");
     parseToken(TokenType::Paren, ")");
-    breakables_.push_back({false});
+    const std::string endLabel = createLabel();
+    emitJumpIfFalse(endLabel);
+    breakables_.push_back({false, false, endLabel});
     parseBlock();
     breakables_.pop_back();
+    emitJump(startLabel);
+    setLabel(endLabel);
     return false;
 }
 
 // ForStatement = 'for' '(' [ ForInit ] ';' [ Expression ] ';' [ ForUpdate ] ')' Block .
 // Змінна з ForInit видима в умові, кроці й тілі, але не після циклу.
+// ПОЛІЗ: крок записано перед тілом, а виконується після нього, тому код кроку
+// обходиться переходами:
+//   ПОЛІЗ(ForInit) m1 : ПОЛІЗ(Expression) m2 JF m3 JMP
+//   m4 : ПОЛІЗ(ForUpdate) m1 JMP
+//   m3 : ПОЛІЗ(Block) m4 JMP m2 :
 bool Parser::parseFor() {
     TraceScope scope(*this, "parseFor");
     parseToken(TokenType::Keyword, "for");
@@ -726,13 +823,27 @@ bool Parser::parseFor() {
     symbols_.openScope();
     if (!at(TokenType::Punct, ";")) parseForInit();
     parseToken(TokenType::Punct, ";");
-    if (!at(TokenType::Punct, ";")) checkCondition(parseExpression(), "for");
+    const std::string conditionLabel = createLabel();
+    const std::string endLabel = createLabel();
+    setLabel(conditionLabel);
+    if (!at(TokenType::Punct, ";")) {
+        checkCondition(parseExpression(), "for");
+        emitJumpIfFalse(endLabel);
+    }
     parseToken(TokenType::Punct, ";");
+    const std::string bodyLabel = createLabel();
+    const std::string updateLabel = createLabel();
+    emitJump(bodyLabel);
+    setLabel(updateLabel);
     if (!at(TokenType::Paren, ")")) parseForUpdate();
+    emitJump(conditionLabel);
     parseToken(TokenType::Paren, ")");
-    breakables_.push_back({false});
+    setLabel(bodyLabel);
+    breakables_.push_back({false, false, endLabel});
     parseBlock();
     breakables_.pop_back();
+    emitJump(updateLabel);
+    setLabel(endLabel);
     symbols_.closeScope();
     return false;
 }
@@ -745,7 +856,9 @@ void Parser::parseForInit() {
     } else {
         const TargetInfo target = parseTarget();
         parseToken(TokenType::AssignOp, "=");
-        checkAssignable(target.type, parseExpression(), std::format("assignment to '{}'", target.name->lexeme));
+        const ExprInfo value = parseExpression();
+        checkAssignable(target.type, value, std::format("assignment to '{}'", target.name->lexeme));
+        emitAssign(target, value);
     }
 }
 
@@ -754,22 +867,32 @@ void Parser::parseForVarDecl() {
     TraceScope scope(*this, "parseForVarDecl");
     const Type type = parseType();
     const Token& name = parseToken(TokenType::Id);
+    const std::string target = reserveVariable(name.lexeme, type);
+    emit(target, "l-val");
     if (at(TokenType::AssignOp)) {
         parseToken(TokenType::AssignOp, "=");
-        checkAssignable(type, parseExpression(), std::format("initialization of '{}'", name.lexeme));
+        const ExprInfo init = parseExpression();
+        checkAssignable(type, init, std::format("initialization of '{}'", name.lexeme));
+        emitStore(type, init);
+    } else {
+        emitDefault(type);
     }
-    declare(name, SymbolKind::Variable, type);
+    emit("=", "assign_op");
+    if (Symbol* symbol = declare(name, SymbolKind::Variable, type)) symbol->target = target;
 }
 
 // ForUpdate = Target '=' Expression | FunctionCall .
 void Parser::parseForUpdate() {
     TraceScope scope(*this, "parseForUpdate");
     if (at(TokenType::Id) && is(1, TokenType::Paren, "(")) {
-        parseFunctionCall();
+        // Результат виклику не використовується — знімається зі стека.
+        if (parseFunctionCall().type.base != BaseType::Void) emit("POP", "stack_op");
     } else {
         const TargetInfo target = parseTarget();
         parseToken(TokenType::AssignOp, "=");
-        checkAssignable(target.type, parseExpression(), std::format("assignment to '{}'", target.name->lexeme));
+        const ExprInfo value = parseExpression();
+        checkAssignable(target.type, value, std::format("assignment to '{}'", target.name->lexeme));
+        emitAssign(target, value);
     }
 }
 
@@ -777,8 +900,10 @@ void Parser::parseForUpdate() {
 // Як інструкцію можна викликати будь-яку функцію; результат відкидається.
 void Parser::parseCallStatement() {
     TraceScope scope(*this, "parseCallStatement");
-    parseFunctionCall();
+    const ExprInfo result = parseFunctionCall();
     parseToken(TokenType::Punct, ";");
+    // Результат виклику не використовується — знімається зі стека.
+    if (result.type.base != BaseType::Void) emit("POP", "stack_op");
 }
 
 // ReturnStatement = 'return' [ Expression ] ';' .
@@ -795,12 +920,14 @@ bool Parser::parseReturn() {
             }
             checkAssignable(currentFunction_->returnType, value,
                             std::format("return value of '{}'", currentFunction_->name));
+            emitStore(currentFunction_->returnType, value);
         }
     } else if (currentFunction_ != nullptr && currentFunction_->returnType.base != BaseType::Void) {
         failSem(keyword, std::format("function '{}' must return a value of type {}", currentFunction_->name,
                                      typeName(currentFunction_->returnType)));
     }
     parseToken(TokenType::Punct, ";");
+    emit("RET");
     return true;
 }
 
@@ -813,6 +940,7 @@ void Parser::parseBreak() {
         failSem(keyword, "break outside of a loop or switch");
     } else {
         breakables_.back().hasBreak = true;
+        emitJump(breakables_.back().endLabel);
     }
     parseToken(TokenType::Punct, ";");
 }
@@ -824,20 +952,30 @@ ExprInfo Parser::parseFunctionCall() {
     const FunctionInfo* function = findFunction(name);
     parseToken(TokenType::Paren, "(");
     std::vector<ExprInfo> args;
-    if (!at(TokenType::Paren, ")")) args = parseArguments();
+    if (!at(TokenType::Paren, ")")) args = parseArguments(function);
     parseToken(TokenType::Paren, ")");
     if (function == nullptr) return {Type{}, {}, false, &name};
     checkArguments(*function, name, args);
+    emitCall(*function);
     return {function->returnType, {}, false, &name};
 }
 
 // Arguments = Expression { ',' Expression } .
-std::vector<ExprInfo> Parser::parseArguments() {
+// ПОЛІЗ аргументів іде підряд; після кожного — перетворення до типу параметра.
+std::vector<ExprInfo> Parser::parseArguments(const FunctionInfo* function) {
     TraceScope scope(*this, "parseArguments");
-    std::vector<ExprInfo> args{parseExpression()};
+    std::vector<ExprInfo> args;
+    const auto parseArgument = [&] {
+        const ExprInfo arg = parseExpression();
+        if (function != nullptr && args.size() < function->params.size()) {
+            emitStore(function->params[args.size()].type, arg);
+        }
+        args.push_back(arg);
+    };
+    parseArgument();
     while (at(TokenType::Punct, ",")) {
         parseToken(TokenType::Punct, ",");
-        args.push_back(parseExpression());
+        parseArgument();
     }
     return args;
 }
@@ -856,23 +994,38 @@ ExprInfo Parser::parseExpression() {
 }
 
 // OrExpr = AndExpr { '||' AndExpr } .
+// ПОЛІЗ за короткою схемою: якщо лівий операнд true, правий не обчислюється:
+//   ПОЛІЗ(a) DUP NOT m JF POP ПОЛІЗ(b) m :
 ExprInfo Parser::parseOrExpr() {
     TraceScope scope(*this, "parseOrExpr");
     ExprInfo left = parseAndExpr();
     while (at(TokenType::OrOp)) {
         const Token& op = parseToken(TokenType::OrOp, "||");
+        const std::string endLabel = createLabel();
+        emit("DUP", "stack_op");
+        emit("NOT", "bool_op");
+        emitJumpIfFalse(endLabel);
+        emit("POP", "stack_op");
         left = binary(left, op, parseAndExpr());
+        setLabel(endLabel);
     }
     return left;
 }
 
 // AndExpr = EqualityExpr { '&&' EqualityExpr } .
+// ПОЛІЗ за короткою схемою: якщо лівий операнд false, правий не обчислюється:
+//   ПОЛІЗ(a) DUP m JF POP ПОЛІЗ(b) m :
 ExprInfo Parser::parseAndExpr() {
     TraceScope scope(*this, "parseAndExpr");
     ExprInfo left = parseEqualityExpr();
     while (at(TokenType::AndOp)) {
         const Token& op = parseToken(TokenType::AndOp, "&&");
+        const std::string endLabel = createLabel();
+        emit("DUP", "stack_op");
+        emitJumpIfFalse(endLabel);
+        emit("POP", "stack_op");
         left = binary(left, op, parseEqualityExpr());
+        setLabel(endLabel);
     }
     return left;
 }
@@ -884,7 +1037,10 @@ ExprInfo Parser::parseEqualityExpr() {
     ExprInfo left = parseRelExpr();
     if (at(TokenType::RelOp, "==") || at(TokenType::RelOp, "!=")) {
         const Token& op = parseToken(TokenType::RelOp);
-        left = binary(left, op, parseRelExpr());
+        const ExprInfo right = parseRelExpr();
+        const ExprInfo result = binary(left, op, right);
+        emitBinary(op, left, right, result);
+        left = result;
         if (at(TokenType::RelOp, "==") || at(TokenType::RelOp, "!=")) {
             fail("equality operators are non-associative, use parentheses");
         }
@@ -903,7 +1059,10 @@ ExprInfo Parser::parseRelExpr() {
     ExprInfo left = parseAddExpr();
     if (atRelOp()) {
         const Token& op = parseToken(TokenType::RelOp);
-        left = binary(left, op, parseAddExpr());
+        const ExprInfo right = parseAddExpr();
+        const ExprInfo result = binary(left, op, right);
+        emitBinary(op, left, right, result);
+        left = result;
         if (atRelOp()) fail("relational operators are non-associative, use parentheses");
     }
     return left;
@@ -911,12 +1070,16 @@ ExprInfo Parser::parseRelExpr() {
 
 // AddExpr = Term { ( '+' | '-' ) Term } .
 // Тип лівого операнда наступного оператора — тип уже обчисленої частини виразу.
+// ПОЛІЗ: оператор додається після ПОЛІЗ обох доданків.
 ExprInfo Parser::parseAddExpr() {
     TraceScope scope(*this, "parseAddExpr");
     ExprInfo left = parseTerm();
     while (at(TokenType::AddOp)) {
         const Token& op = parseToken(TokenType::AddOp);
-        left = binary(left, op, parseTerm());
+        const ExprInfo right = parseTerm();
+        const ExprInfo result = binary(left, op, right);
+        emitBinary(op, left, right, result);
+        left = result;
     }
     return left;
 }
@@ -927,7 +1090,10 @@ ExprInfo Parser::parseTerm() {
     ExprInfo left = parseUnaryExpr();
     while (at(TokenType::MultOp)) {
         const Token& op = parseToken(TokenType::MultOp);
-        left = binary(left, op, parseUnaryExpr());
+        const ExprInfo right = parseUnaryExpr();
+        const ExprInfo result = binary(left, op, right);
+        emitBinary(op, left, right, result);
+        left = result;
     }
     return left;
 }
@@ -938,11 +1104,16 @@ ExprInfo Parser::parseUnaryExpr() {
     if (at(TokenType::AddOp, "-")) {
         const Token& op = parseToken(TokenType::AddOp, "-");
         negateNext_ = true;  // дозволяє літерал 2147483648 одразу після мінуса
-        return unary(op, parseUnaryExpr());
+        const ExprInfo operand = parseUnaryExpr();
+        const ExprInfo result = unary(op, operand);
+        emitNegate(operand, result);
+        return result;
     }
     if (at(TokenType::NotOp)) {
         const Token& op = parseToken(TokenType::NotOp, "!");
-        return unary(op, parseUnaryExpr());
+        const ExprInfo result = unary(op, parseUnaryExpr());
+        emit("NOT", "bool_op");
+        return result;
     }
     return parsePowerExpr();
 }
@@ -955,7 +1126,10 @@ ExprInfo Parser::parsePowerExpr() {
     ExprInfo base = parsePrimary();
     if (at(TokenType::PowOp)) {
         const Token& op = parseToken(TokenType::PowOp, "**");
-        base = binary(base, op, parseUnaryExpr());
+        const ExprInfo exponent = parseUnaryExpr();
+        const ExprInfo result = binary(base, op, exponent);
+        emitBinary(op, base, exponent, result);
+        base = result;
     }
     return base;
 }
@@ -965,20 +1139,25 @@ ExprInfo Parser::parsePowerExpr() {
 ExprInfo Parser::parsePrimary() {
     TraceScope scope(*this, "parsePrimary");
     const bool negated = std::exchange(negateNext_, false);
+    // ПОЛІЗ константи — сама константа з її типом PSM.
     if (at(TokenType::IntNum)) {
         const Token& token = parseToken(TokenType::IntNum);
+        emit(token.lexeme, "int");
         return {Type::of(BaseType::Int), intLiteral(token, negated), true, &token};
     }
     if (at(TokenType::FloatNum)) {
         const Token& token = parseToken(TokenType::FloatNum);
+        emit(token.lexeme, "float");
         return {Type::of(BaseType::Float), std::stod(token.lexeme), true, &token};
     }
     if (at(TokenType::StrVal)) {
         const Token& token = parseToken(TokenType::StrVal);
+        emit(token.lexeme, "string");
         return {Type::of(BaseType::String), token.lexeme, true, &token};
     }
     if (at(TokenType::BoolVal)) {
         const Token& token = parseToken(TokenType::BoolVal);
+        emit(token.lexeme, "bool");
         return {Type::of(BaseType::Boolean), token.lexeme == "true", true, &token};
     }
     if (at(TokenType::Id)) return parseNameExpr();
@@ -1000,29 +1179,40 @@ ExprInfo Parser::parseNameExpr() {
     TraceScope scope(*this, "parseNameExpr");
     const Token& name = parseToken(TokenType::Id);
     if (at(TokenType::Bracket, "[")) {
+        // ПОЛІЗ: a ПОЛІЗ(index) ALOAD
+        emitVariable(symbols_.lookup(name.lexeme), "r-val");
         parseToken(TokenType::Bracket, "[");
         const ExprInfo index = parseExpression();
         parseToken(TokenType::Bracket, "]");
-        return elementValue(name, index);
+        const ExprInfo element = elementValue(name, index);
+        emit("ALOAD", "arr_op");
+        return element;
     }
     if (at(TokenType::Punct, ".")) {
+        // Значення перелічення під час виконання — номер елемента.
         parseToken(TokenType::Punct, ".");
-        return enumValue(name, parseToken(TokenType::Id));
+        const ExprInfo item = enumValue(name, parseToken(TokenType::Id));
+        if (item.value) emit(std::to_string(std::get<EnumItem>(*item.value).index), "int");
+        return item;
     }
     if (at(TokenType::Paren, "(")) {
+        // ПОЛІЗ: ПОЛІЗ(аргумент 1) ... ПОЛІЗ(аргумент n) f CALL
         const FunctionInfo* function = findFunction(name);
         parseToken(TokenType::Paren, "(");
         std::vector<ExprInfo> args;
-        if (!at(TokenType::Paren, ")")) args = parseArguments();
+        if (!at(TokenType::Paren, ")")) args = parseArguments(function);
         parseToken(TokenType::Paren, ")");
         if (function == nullptr) return {Type{}, {}, false, &name};
         checkArguments(*function, name, args);
         if (function->returnType.base == BaseType::Void) {
             failSem(name, std::format("void function '{}' cannot be used in an expression", name.lexeme));
         }
+        emitCall(*function);
         return {function->returnType, {}, false, &name};
     }
-    return nameValue(name);
+    const ExprInfo value = nameValue(name);
+    emitVariable(symbols_.lookup(name.lexeme), "r-val");
+    return value;
 }
 
 // ReadCall = 'read' '(' ')' .
@@ -1032,6 +1222,7 @@ ExprInfo Parser::parseReadCall() {
     const Token& name = parseToken(TokenType::Builtin, "read");
     parseToken(TokenType::Paren, "(");
     parseToken(TokenType::Paren, ")");
+    emit("INP", "inp_op");
     return {Type::of(BaseType::String), {}, false, &name};
 }
 
@@ -1050,6 +1241,7 @@ ExprInfo Parser::parseConversion() {
         failSem(*argument.token,
                 std::format("cannot convert {} to {}", typeName(argument.type), typeName(result)));
     }
+    emitConversion(result, argument);
     return {result, {}, false, &keyword};
 }
 

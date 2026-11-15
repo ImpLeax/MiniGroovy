@@ -152,4 +152,47 @@ void printSemanticSummary(std::ostream& out, const ParseResult& result) {
     out << "Semantic: semantic analysis aborted\n";
 }
 
+void printPostfixProgram(std::ostream& out, const PostfixProgram& program) {
+    out << "Translator: translation to postfix code completed successfully\n";
+    for (const PostfixModule& module : program.modules) {
+        out << std::format("\nModule {} ({})\n", module.name, module.fileName());
+
+        std::string vars;
+        for (const PostfixVar& var : module.vars) {
+            vars += std::format("{}{} {}", vars.empty() ? "" : ", ", var.name, var.type);
+        }
+        out << "Variables: " << (vars.empty() ? "-" : vars) << '\n';
+        if (!module.globals.empty()) {
+            std::string globals;
+            for (const std::string& name : module.globals) globals += (globals.empty() ? "" : ", ") + name;
+            out << "Global variables: " << globals << '\n';
+        }
+        if (!module.funcs.empty()) {
+            std::string funcs;
+            for (const PostfixFunction& f : module.funcs) {
+                funcs += std::format("{}{} {} {}", funcs.empty() ? "" : ", ", f.name, f.type, f.arity);
+            }
+            out << "Functions: " << funcs << '\n';
+        }
+
+        if (!module.labels.empty()) {
+            const std::string header = std::format("{:<8}  {:>5}", "Label", "Value");
+            out << "Label table (tableOfLabel)\n" << header << '\n';
+            printRule(out, header.size());
+            for (const auto& [label, value] : module.labels) out << std::format("{:<8}  {:>5}\n", label, value);
+        }
+
+        const std::size_t w =
+            columnWidth(module.code, [](const Instruction& i) -> const std::string& { return i.lexeme; });
+        const std::string header = std::format("{:>5}  {:<{}}  {}", "#", "Lexeme", w, "Token");
+        out << "Postfix code (postfixCode)\n" << header << '\n';
+        printRule(out, header.size() + 4);
+        for (std::size_t i = 0; i < module.code.size(); ++i) {
+            const Instruction& instruction = module.code[i];
+            const std::string row = std::format("{:>5}  {:<{}}  {}", i, instruction.lexeme, w, instruction.token);
+            out << row.substr(0, row.find_last_not_of(' ') + 1) << '\n';
+        }
+    }
+}
+
 }  // namespace minigroovy

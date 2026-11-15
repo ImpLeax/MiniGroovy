@@ -1,0 +1,4 @@
+// Expected: is out of range -2147483648..2147483647
+int big = 2147483647;
+big = big + 1;
+print(big);

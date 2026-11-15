@@ -1,0 +1,88 @@
+// Functions, arrays, enum, range type and switch on strings
+enum Level { LOW, MIDDLE, HIGH }
+type Mark = 1..5;
+
+final int COUNT = 5;
+int data[COUNT] = {7, 2, 9, 4, 1};
+int swaps = 0;
+
+// Recursive function
+int fib(int n) {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+// The array is passed by reference and sorted in place
+void sort(int items[], int size) {
+    for (int i = 0; i < size; i = i + 1) {
+        for (int j = 0; j < size - 1 - i; j = j + 1) {
+            if (items[j] > items[j + 1]) {
+                int tmp = items[j];
+                items[j] = items[j + 1];
+                items[j + 1] = tmp;
+                swaps = swaps + 1;
+            }
+        }
+    }
+}
+
+Level classify(int value) {
+    if (value < 3) {
+        return Level.LOW;
+    }
+    if (value < 7 || value == 8) {
+        return Level.MIDDLE;
+    }
+    return Level.HIGH;
+}
+
+// The result is checked against the range 1..5
+Mark toMark(int score) {
+    return int(score / 20.0) + 1;
+}
+
+print("fib(10) = ");
+print(fib(10));
+print("\n");
+
+sort(data, COUNT);
+for (int k = 0; k < COUNT; k = k + 1) {
+    print(data[k]);
+    print(" ");
+}
+print("\nswaps = ");
+print(swaps);
+print("\n");
+
+int k = 0;
+while (true) {
+    Level level = classify(data[k]);
+    if (level == Level.HIGH) {
+        break;
+    }
+    k = k + 1;
+}
+print("first high value = ");
+print(data[k]);
+print("\n");
+
+String command = "stop";
+switch (command) {
+    case "start":
+        print("starting\n");
+    case "stop":
+    case "halt":
+        print("stopping\n");
+    case "pause":
+        print("pausing\n");
+        break;
+    default:
+        print("unknown\n");
+}
+
+Mark mark = toMark(73);
+print("mark = ");
+print(mark);
+print("\n");

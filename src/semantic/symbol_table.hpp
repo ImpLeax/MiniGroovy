@@ -41,6 +41,7 @@ struct Symbol {
     std::optional<Value> value;              // значення константи, відоме під час трансляції
     const UserType* userType = nullptr;      // для Enum і Range
     const FunctionInfo* function = nullptr;  // для Function
+    std::string target;                      // ім'я змінної в модулі ПОЛІЗ (може бути перейменованою: x@1)
 };
 
 // Таблиця імен з вкладеними областями видимості. Пошук іде від поточної

@@ -10,6 +10,7 @@
 #include "lexer/lexer.hpp"
 #include "parser/parser.hpp"
 #include "lexer_tests.hpp"
+#include "pipeline.hpp"
 
 namespace minigroovy::test {
 
@@ -85,6 +86,31 @@ void checkSemantics(TestRunner& t, const std::filesystem::path& path, int expect
                                   detail));
 }
 
+// Перший рядок «// Expected: текст» — очікуваний фрагмент повідомлення про помилку виконання.
+std::string expectedMessageOf(const std::string& source) {
+    const std::string marker = "// Expected: ";
+    if (!source.starts_with(marker)) return {};
+    const std::size_t end = source.find_first_of("\r\n");
+    return source.substr(marker.size(), end == std::string::npos ? std::string::npos : end - marker.size());
+}
+
+// Приклад транслюється у ПОЛІЗ, а виконання дає очікуваний вивід.
+void checkRun(TestRunner& t, const std::filesystem::path& path, const std::string& input, const std::string& output) {
+    const Compiled compiled = compile(readFile(path), path.stem().string());
+    const Execution run = compiled.ok ? execute(compiled.program, input) : Execution{false, {}, compiled.error};
+    t.check(run.ok && run.output == output, "example " + path.filename().string() + " runs on PSM",
+            std::format("expected \"{}\", got \"{}\" {}", output, run.output, run.error));
+}
+
+// Приклад транслюється, а виконання завершується аварійно з повідомленням, що містить fragment.
+void checkRuntimeError(TestRunner& t, const std::filesystem::path& path, const std::string& fragment) {
+    const Compiled compiled = compile(readFile(path), path.stem().string());
+    const Execution run = compiled.ok ? execute(compiled.program) : Execution{true, {}, compiled.error};
+    const bool ok = compiled.ok && !run.ok && !fragment.empty() && run.error.find(fragment) != std::string::npos;
+    t.check(ok, "runtime error example " + path.filename().string(),
+            std::format("expected runtime error with \"{}\", got {}", fragment, run.ok ? "success" : run.error));
+}
+
 }  // namespace
 
 void runExampleTests(TestRunner& t, const std::filesystem::path& examplesDir) {
@@ -124,6 +150,33 @@ void runExampleTests(TestRunner& t, const std::filesystem::path& examplesDir) {
         for (const auto& entry : std::filesystem::directory_iterator(semanticErrorsDir)) {
             if (entry.path().extension() != ".mgy") continue;
             checkSemantics(t, entry.path(), expectedLineOf(readFile(entry.path())));
+        }
+    }
+
+    // Коректні приклади транслюються у ПОЛІЗ і виконуються в PSM.
+    for (const auto& entry : std::filesystem::directory_iterator(examplesDir)) {
+        const std::string name = entry.path().filename().string();
+        if (entry.path().extension() != ".mgy" || name == "tmp.mgy" || name == "lexically_valid.mgy") continue;
+        const Compiled compiled = compile(readFile(entry.path()), entry.path().stem().string());
+        t.check(compiled.ok, "example " + name + " is translated to postfix code", compiled.error);
+    }
+    checkRun(t, basePath, "3\n",
+             "MiniGroovy\nEnter an integer from 0 to 5\nFactorial = 6\nCalls = 3\n3\t4\t5\t\n60\nMedium number\n"
+             "2.75\n1.0\n-3\n512.0\ntrue\n7\n3\nFinished\n");
+    checkRun(t, basePath, "\n", "MiniGroovy\nEnter an integer from 0 to 5\nInput is outside the allowed range\n");
+    checkRun(t, examplesDir / "scopes.mgy", "", "6\n0\n2\n4\n0\nzero\ntrue");
+    checkRun(t, examplesDir / "translation.mgy", "", "1.25\n");
+    checkRun(t, examplesDir / "functions.mgy", "",
+             "fib(10) = 55\n1 2 4 7 9 \nswaps = 7\nfirst high value = 7\nstopping\npausing\nmark = 4\n");
+    // У nested.mgy сума елементів дорівнює 16, а тип Score — 0..10: помилка виконання за специфікацією.
+    checkRuntimeError(t, examplesDir / "nested.mgy", "value 16 is out of range 0..10");
+
+    // Кожен файл у examples/runtime_errors/ транслюється, але виконання завершується аварійно.
+    const std::filesystem::path runtimeErrorsDir = examplesDir / "runtime_errors";
+    if (std::filesystem::exists(runtimeErrorsDir)) {
+        for (const auto& entry : std::filesystem::directory_iterator(runtimeErrorsDir)) {
+            if (entry.path().extension() != ".mgy") continue;
+            checkRuntimeError(t, entry.path(), expectedMessageOf(readFile(entry.path())));
         }
     }
 

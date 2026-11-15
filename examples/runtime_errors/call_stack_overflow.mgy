@@ -1,0 +1,5 @@
+// Expected: call stack overflow
+int depth(int n) {
+    return depth(n + 1);
+}
+print(depth(0));

@@ -4,8 +4,10 @@
 #include <filesystem>
 #include <iostream>
 
+#include "codegen_tests.hpp"
 #include "lexer_tests.hpp"
 #include "parser_tests.hpp"
+#include "psm_tests.hpp"
 #include "semantic_tests.hpp"
 
 int main(int argc, char** argv) {
@@ -13,6 +15,8 @@ int main(int argc, char** argv) {
     minigroovy::test::runLexerTests(runner);
     minigroovy::test::runParserTests(runner);
     minigroovy::test::runSemanticTests(runner);
+    minigroovy::test::runCodegenTests(runner);
+    minigroovy::test::runPsmTests(runner);
     if (argc > 1) {
         minigroovy::test::runExampleTests(runner, std::filesystem::path(argv[1]));
     }

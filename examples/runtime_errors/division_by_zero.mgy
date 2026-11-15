@@ -1,0 +1,4 @@
+// Expected: division by zero
+int zero = 0;
+float ratio = 10 / zero;
+print(ratio);

@@ -1,0 +1,4 @@
+// Expected: cannot convert
+String text = "12a";
+int n = int(text);
+print(n);

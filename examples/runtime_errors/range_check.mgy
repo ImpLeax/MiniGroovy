@@ -1,0 +1,6 @@
+// Expected: is out of range 0..100
+type Percent = 0..100;
+Percent p;
+int value = 40;
+p = value * 3;
+print(p);

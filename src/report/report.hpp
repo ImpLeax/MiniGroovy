@@ -4,6 +4,7 @@
 
 #include "lexer/lexer.hpp"
 #include "parser/parser.hpp"
+#include "postfix/postfix.hpp"
 #include "semantic/symbol_table.hpp"
 
 namespace minigroovy {
@@ -28,5 +29,8 @@ void printNameTable(std::ostream& out, const SymbolTable& table);
 
 // Підсумок семантичного аналізу: успіх або діагностика й повідомлення про аварійне завершення.
 void printSemanticSummary(std::ostream& out, const ParseResult& result);
+
+// Програма у ПОЛІЗ: для кожного модуля змінні, функції, таблиця міток і нумерований постфіксний код.
+void printPostfixProgram(std::ostream& out, const PostfixProgram& program);
 
 }  // namespace minigroovy

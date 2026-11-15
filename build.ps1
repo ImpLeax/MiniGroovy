@@ -1,6 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Збирає транслятор MiniGroovy (minigroovy.exe) і, за потреби, запускає тести.
+    Збирає транслятор MiniGroovy (minigroovy.exe), віртуальну машину PSM (psm.exe)
+    і, за потреби, запускає тести.
 
 .DESCRIPTION
     Скрипт компілює всі файли src/**/*.cpp компілятором g++ (MinGW-w64).
@@ -100,15 +101,22 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $compiler = Find-Compiler
 Write-Host "Compiler: $compiler"
 
-$appSources = @(Get-ChildItem -Path $srcDir -Recurse -Filter '*.cpp' | ForEach-Object { $_.FullName })
+# Спільний код (лексер, парсер, генератор ПОЛІЗ, PSM) без точок входу main.cpp і psm_main.cpp.
+$entryPoints = @('main.cpp', 'psm_main.cpp')
+$libSources = @(Get-ChildItem -Path $srcDir -Recurse -Filter '*.cpp' |
+    Where-Object { $entryPoints -notcontains $_.Name } | ForEach-Object { $_.FullName })
+
 $appExe = Join-Path $buildDir 'minigroovy.exe'
-Invoke-Compiler $compiler $appSources $appExe @($srcDir)
+Invoke-Compiler $compiler ($libSources + (Join-Path $srcDir 'main.cpp')) $appExe @($srcDir)
 Test-NoMinGwDependencies $compiler $appExe
 Write-Host "Done: $appExe" -ForegroundColor Green
 
+$psmExe = Join-Path $buildDir 'psm.exe'
+Invoke-Compiler $compiler ($libSources + (Join-Path $srcDir 'psm_main.cpp')) $psmExe @($srcDir)
+Test-NoMinGwDependencies $compiler $psmExe
+Write-Host "Done: $psmExe" -ForegroundColor Green
+
 if ($Test) {
-    # Тести використовують увесь код лексера, крім main.cpp транслятора.
-    $libSources = @($appSources | Where-Object { (Split-Path $_ -Leaf) -ne 'main.cpp' })
     $testSources = @(Get-ChildItem -Path $testsDir -Filter '*.cpp' | ForEach-Object { $_.FullName })
     $testExe = Join-Path $buildDir 'minigroovy_tests.exe'
     Invoke-Compiler $compiler ($libSources + $testSources) $testExe @($srcDir, $testsDir)

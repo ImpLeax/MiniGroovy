@@ -7,9 +7,12 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "lexer/token.hpp"
+#include "postfix/postfix.hpp"
 #include "semantic/symbol_table.hpp"
 #include "semantic/types.hpp"
 
@@ -45,11 +48,15 @@ struct ExprInfo {
     const Token* token = nullptr;  // перша лексема виразу — позиція для повідомлень
 };
 
-// Синтаксичний і семантичний аналізатор MiniGroovy методом рекурсивного спуску.
+// Запис ПОЛІЗ для значення, відомого під час трансляції: 5 int, "a" string, номер елемента enum.
+Instruction literalInstruction(const Value& value);
+
+// Синтаксичний і семантичний аналізатор MiniGroovy методом рекурсивного спуску,
+// доповнений генеруванням постфіксного коду (ПОЛІЗ) для PSM.
 // Кожному нетерміналу граматики відповідає метод parseName(); методи виразів
 // повертають тип виразу, методи інструкцій — ознаку «гарантує повернення».
 // Розбір виконується двома проходами: перший перевіряє синтаксис і запам'ятовує
-// заголовки функцій, другий виконує семантичний аналіз.
+// заголовки функцій, другий виконує семантичний аналіз і генерує ПОЛІЗ.
 // Аналіз зупиняється на першій помилці.
 class Parser {
 public:
@@ -61,6 +68,12 @@ public:
 
     // Таблиця імен, побудована під час семантичного аналізу.
     const SymbolTable& symbols() const { return symbols_; }
+
+    // Ім'я програми — ім'я головного модуля ПОЛІЗ (модулі функцій: ім'я$функція).
+    void setProgramName(std::string name) { programName_ = std::move(name); }
+
+    // Програма у ПОЛІЗ, згенерована другим проходом (має сенс, якщо аналіз успішний).
+    const PostfixProgram& program() const { return program_; }
 
 private:
     friend class TraceScope;
@@ -75,6 +88,7 @@ private:
     struct TargetInfo {
         Type type;
         const Token* name;
+        bool element = false;  // елемент масиву (запис через ASTORE), інакше змінна (= assign_op)
     };
 
     // Стан інструкції switch для перевірки міток.
@@ -82,12 +96,25 @@ private:
         Type selector;
         std::vector<Value> labels;
         bool hasDefault = false;
+        // Генерування коду: значення case та мітки їхніх секцій перевіряються після всіх секцій.
+        std::string section;                                    // мітка поточної секції
+        std::vector<std::pair<Instruction, std::string>> cases;  // літерал case -> мітка секції
+        std::string defaultLabel;
     };
 
     // Конструкція, яку завершує break: цикл або switch.
     struct Breakable {
         bool isSwitch = false;
         bool hasBreak = false;
+        std::string endLabel;  // мітка за конструкцією: сюди переходить break
+    };
+
+    // Стан генерування одного модуля ПОЛІЗ.
+    struct ModuleState {
+        PostfixModule* module = nullptr;
+        int labels = 0;                         // лічильник міток m1, m2, ...
+        int temps = 0;                          // лічильник тимчасових змінних switch@N
+        std::unordered_set<std::string> names;  // зайняті імена змінних модуля
     };
 
     bool runPass(bool semantic);
@@ -103,7 +130,7 @@ private:
     void parseEnumDeclaration();
     void parseTypeDeclaration();
     int parseArraySize();
-    std::vector<ExprInfo> parseInitList();
+    std::vector<ExprInfo> parseInitList(const std::string& array, const Type& element);
     std::vector<const Token*> parseEnumItems();
     std::int64_t parseRangeBound();
     Type parseType();
@@ -134,7 +161,7 @@ private:
     bool parseReturn();
     void parseBreak();
     ExprInfo parseFunctionCall();
-    std::vector<ExprInfo> parseArguments();
+    std::vector<ExprInfo> parseArguments(const FunctionInfo* function);
 
     // 7.3 Вирази
     ExprInfo parseExpression();
@@ -197,6 +224,28 @@ private:
     std::int64_t intLiteral(const Token& token, bool negated);
     std::int64_t knownIntConstant(const Token& name, std::string_view what);
 
+    // Генерування ПОЛІЗ (codegen.cpp). У першому проході всі методи нічого не роблять.
+    void resetCodegen();
+    void beginFunctionModule(const FunctionInfo& function);
+    void endFunctionModule();
+    void emit(std::string lexeme, std::string token = {});
+    std::string createLabel();
+    void setLabel(const std::string& label);
+    void emitJump(const std::string& label);
+    void emitJumpIfFalse(const std::string& label);
+    std::string reserveVariable(const std::string& name, const Type& type);
+    std::string reserveTemp(const std::string& prefix);
+    void setVariableType(const std::string& name, const Type& type);
+    void emitVariable(const Symbol* symbol, const std::string& access);
+    void emitDefault(const Type& type);
+    void emitStore(const Type& to, const ExprInfo& from);
+    void emitBinary(const Token& op, const ExprInfo& left, const ExprInfo& right, const ExprInfo& result);
+    void emitNegate(const ExprInfo& operand, const ExprInfo& result);
+    void emitConversion(const Type& to, const ExprInfo& argument);
+    void emitCall(const FunctionInfo& function);
+    void emitIntCheck();
+    void emitAssign(const TargetInfo& target, const ExprInfo& value);
+
     const std::vector<Token>& tokens_;
     std::size_t numRow_ = 0;  // номер поточного запису таблиці розбору (з 0)
     std::optional<SyntaxError> error_;
@@ -213,6 +262,13 @@ private:
     const FunctionInfo* currentFunction_ = nullptr;                 // функція, тіло якої розбирається
     std::vector<Breakable> breakables_;                             // охоплювальні цикли та switch
     bool negateNext_ = false;  // перед літералом стоїть унарний мінус (для -2147483648)
+
+    // Генерування ПОЛІЗ
+    std::string programName_ = "program";
+    PostfixProgram program_;
+    ModuleState main_;             // головний модуль: глобальні змінні та інструкції верхнього рівня
+    ModuleState function_;         // модуль функції, тіло якої розбирається
+    ModuleState* gen_ = &main_;    // модуль, до якого додається код
 };
 
 }  // namespace minigroovy
