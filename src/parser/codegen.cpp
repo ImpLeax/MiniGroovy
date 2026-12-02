@@ -54,7 +54,7 @@ Instruction literalInstruction(const Value& value) {
 // Новий другий прохід: головний модуль порожній, код додається до нього.
 void Parser::resetCodegen() {
     program_ = PostfixProgram{programName_, {}};
-    program_.modules.push_back(PostfixModule{programName_, {}, {}, {}, {}, {}});
+    program_.modules.push_back(PostfixModule{programName_, {}, {}, {}, {}, {}, "void", 0});
     main_ = ModuleState{&program_.modules.front(), 0, 0, {}};
     function_ = ModuleState{};
     gen_ = &main_;
@@ -63,7 +63,8 @@ void Parser::resetCodegen() {
 // Кожна функція — окремий модуль ім'я_програми$ім'я_функції.
 void Parser::beginFunctionModule(const FunctionInfo& function) {
     if (!semantic_) return;
-    program_.modules.push_back(PostfixModule{programName_ + "$" + function.name, {}, {}, {}, {}, {}});
+    program_.modules.push_back(PostfixModule{programName_ + "$" + function.name, {}, {}, {}, {}, {},
+                                            psmType(function.returnType), static_cast<int>(function.params.size())});
     function_ = ModuleState{&program_.modules.back(), 0, 0, {}};
     gen_ = &function_;
 }

@@ -39,6 +39,10 @@ struct PostfixModule {
     std::vector<PostfixFunction> funcs;                // .funcs
     std::vector<std::pair<std::string, int>> labels;   // .labels: мітка -> номер запису ПОЛІЗ
     std::vector<Instruction> code;                     // .code
+    // Сигнатура функції (у файл .postfix не записується, потрібна для трансляції у CIL):
+    // тип результату й кількість параметрів; для головного модуля — void і 0.
+    std::string returnType = "void";
+    int arity = 0;
 
     std::string fileName() const { return name + ".postfix"; }
 };

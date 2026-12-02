@@ -1,11 +1,14 @@
 // Транслятор MiniGroovy: лексичний (КП1), синтаксичний (КП2) і семантичний (КП3) аналізатори
-// та генерування постфіксного коду (ПОЛІЗ) для віртуальної машини PSM (КП4).
+// та генерування постфіксного коду (ПОЛІЗ) для віртуальної машини PSM (КП4)
+// або коду CIL для віртуальної машини CLR (КП5).
 //
-// Використання:  minigroovy.exe [--trace] [--parse-trace] [-o <каталог>] <file.mgy>
-//                --trace       — покроково показати роботу діаграми станів
-//                --parse-trace — показати журнал рекурсивного спуску
-//                -o <каталог>  — куди записати файли .postfix (за замовчуванням
-//                                підкаталог postfix поруч із вихідним файлом)
+// Використання:  minigroovy.exe [--trace] [--parse-trace] [--target psm|clr] [-o <каталог>] <file.mgy>
+//                --trace        — покроково показати роботу діаграми станів
+//                --parse-trace  — показати журнал рекурсивного спуску
+//                --target psm   — ПОЛІЗ, файли .postfix для PSM (за замовчуванням)
+//                --target clr   — код CIL, файл .il для асемблера ilasm і CLR
+//                -o <каталог>   — куди записати результат (за замовчуванням
+//                                 підкаталог postfix або il поруч із вихідним файлом)
 // Коди виходу:   0 — трансляція успішна, 1 — лексична помилка,
 //                2 — неправильні аргументи, файл не прочитано або не записано,
 //                3 — синтаксична помилка, 4 — семантична помилка.
@@ -17,6 +20,7 @@
 #include <string>
 #include <string_view>
 
+#include "cil/cil.hpp"
 #include "lexer/lexer.hpp"
 #include "parser/parser.hpp"
 #include "report/report.hpp"
@@ -36,15 +40,19 @@ namespace {
 constexpr std::string_view kSourceExtension = ".mgy";
 
 void printUsage(std::ostream& out) {
-    out << "MiniGroovy translator to postfix code\n"
-        << "Usage: minigroovy [--trace] [--parse-trace] [-o <directory>] <file" << kSourceExtension << ">\n"
+    out << "MiniGroovy translator to postfix code (PSM) and CIL (CLR)\n"
+        << "Usage: minigroovy [--trace] [--parse-trace] [--target psm|clr] [-o <directory>] <file"
+        << kSourceExtension << ">\n"
         << "Prints the symbol table, the identifier table and the constant table,\n"
         << "checks the syntax of the program by recursive descent, then checks\n"
         << "declarations, scopes and types, prints the name table and translates\n"
-        << "the program to postfix code for the PSM (one .postfix file per module).\n"
+        << "the program to postfix code for the PSM (one .postfix file per module)\n"
+        << "or to CIL for the CLR (one .il file for the ilasm assembler).\n"
         << "  --trace         show every step of the state diagram before the tables\n"
         << "  --parse-trace   show every call of the recursive descent parser\n"
-        << "  -o <directory>  where to write .postfix files (default: postfix next to the source)\n";
+        << "  --target psm    write postfix code for the PSM (default)\n"
+        << "  --target clr    write CIL code for the CLR\n"
+        << "  -o <directory>  where to write the result (default: postfix or il next to the source)\n";
 }
 
 // Ім'я програми — ім'я головного модуля ПОЛІЗ. Символи, яких немає в
@@ -77,6 +85,22 @@ bool savePostfixProgram(const minigroovy::PostfixProgram& program, const std::fi
     return true;
 }
 
+// Код CIL — один файл <програма>.il. UTF-8 з BOM: так ilasm правильно читає
+// рядкові літерали з не-ASCII символами.
+bool saveCilProgram(const std::string& name, const std::string& code, const std::filesystem::path& directory) {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    const std::filesystem::path file = directory / (name + ".il");
+    std::ofstream out(file, std::ios::binary);
+    if (out) out << "\xEF\xBB\xBF" << code;
+    if (!out) {
+        std::cerr << "Error: cannot write file '" << file.string() << "'\n";
+        return false;
+    }
+    std::cout << "\nTranslator: CIL code saved to " << file.string() << '\n';
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -90,6 +114,7 @@ int main(int argc, char** argv) {
     bool parseTrace = false;
     const char* fileArg = nullptr;
     const char* outputArg = nullptr;
+    bool clr = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "-h" || arg == "--help") {
@@ -100,6 +125,9 @@ int main(int argc, char** argv) {
             trace = true;
         } else if (arg == "--parse-trace") {
             parseTrace = true;
+        } else if (arg == "--target" && i + 1 < argc &&
+                   (std::string_view(argv[i + 1]) == "psm" || std::string_view(argv[i + 1]) == "clr")) {
+            clr = std::string_view(argv[++i]) == "clr";
         } else if (arg == "-o" && i + 1 < argc) {
             outputArg = argv[++i];
         } else if (fileArg == nullptr && !arg.starts_with('-')) {
@@ -163,6 +191,20 @@ int main(int argc, char** argv) {
 
     // Трансляцію у ПОЛІЗ виконано тим самим другим проходом.
     std::cout << '\n';
+    if (clr) {
+        // КП5: ПОЛІЗ перекладається у CIL запис за записом.
+        std::string code;
+        try {
+            code = minigroovy::translateToCil(parser.program());
+        } catch (const minigroovy::CilError& error) {
+            std::cerr << "Error: CIL translation failed: " << error.what() << '\n';
+            return 2;
+        }
+        std::cout << "Translator: translation to CIL completed successfully\n\n" << code;
+        const std::filesystem::path outputDir =
+            outputArg != nullptr ? std::filesystem::path(outputArg) : path.parent_path() / "il";
+        return saveCilProgram(parser.program().name, code, outputDir) ? 0 : 2;
+    }
     minigroovy::printPostfixProgram(std::cout, parser.program());
     const std::filesystem::path outputDir =
         outputArg != nullptr ? std::filesystem::path(outputArg) : path.parent_path() / "postfix";
